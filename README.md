@@ -1,4 +1,4 @@
-# Advnace-ML---Project
+# Advance ML Project
 
 Knowledge Distillation on EuroSAT
 
