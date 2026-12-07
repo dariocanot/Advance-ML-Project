@@ -1,0 +1,28 @@
+# Environments and credentials
+.venv/
+venv/
+.env
+.env.*
+.netrc
+_netrc
+.wandb/
+
+# Python and Jupyter
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Dataset and generated files
+/data/*
+!/data/.gitkeep
+!/data/eurosat_split_seed0.npz
+/checkpoints/*
+!/checkpoints/.gitkeep
+/results/*
+!/results/.gitkeep
+/wandb/*
+!/wandb/.gitkeep
+notebooks/wandb/
+*.pt
+*.pth
+*.ckpt
