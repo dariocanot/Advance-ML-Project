@@ -91,5 +91,7 @@ def split_hash(data_root, seed=SEED):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-STUDENT_CONFIG = {'num_epochs': 20, 'lr': 1e-3, 'l2_reg': 1e-4, 'gamma': 0.95}
-TEACHER_CONFIG = {'num_epochs': 20, 'lr': 1e-4, 'l2_reg': 1e-4, 'gamma': 0.95}
+STUDENT_CONFIG = {'num_epochs': 20, 'lr': 1e-3, 'l2_reg': 1e-4, 'gamma': 0.95,
+                  'early_stopping': True, 'stopping_patience': 5}
+TEACHER_CONFIG = {'num_epochs': 20, 'lr': 1e-4, 'l2_reg': 1e-4, 'gamma': 0.95,
+                  'early_stopping': True, 'stopping_patience': 5}
