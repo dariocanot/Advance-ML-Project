@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import random
 from copy import copy
@@ -5,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import wandb
 from torchvision import datasets, transforms
 
 
@@ -95,3 +97,28 @@ STUDENT_CONFIG = {'num_epochs': 20, 'lr': 1e-3, 'l2_reg': 1e-4, 'gamma': 0.95,
                   'early_stopping': True, 'stopping_patience': 5}
 TEACHER_CONFIG = {'num_epochs': 20, 'lr': 1e-4, 'l2_reg': 1e-4, 'gamma': 0.95,
                   'early_stopping': True, 'stopping_patience': 5}
+# distillation shares the student budget; alpha weights the distillation term (Practical 5):
+DISTILLATION_CONFIG = {**STUDENT_CONFIG, 'temperature': 10., 'alpha': 0.5}
+
+# pinned W&B checkpoints of the trained teacher and baseline student:
+TEACHER_ARTIFACT = f'{WANDB_ENTITY}/{WANDB_PROJECT}/teacher-resnet18:v0'
+TEACHER_DIGEST = '5a0f0d359160f89a1e941c20960dabf9'
+BASELINE_ARTIFACT = f'{WANDB_ENTITY}/{WANDB_PROJECT}/baseline-student:v1'
+BASELINE_DIGEST = '6b5bec312fdbb3e31339f4d931cd6278'
+DISTILLED_ARTIFACT = f'{WANDB_ENTITY}/{WANDB_PROJECT}/distilled-student:v0'
+DISTILLED_DIGEST = 'd99d29fcb3da680cacc36beafefa5496'
+
+
+def fetch_checkpoint(artifact_path: str, expected_digest: str, checkpoints_root, run=None):
+    """Download a pinned W&B model checkpoint once and verify its contents."""
+    artifact = run.use_artifact(artifact_path) if run is not None else wandb.Api().artifact(artifact_path)
+    assert artifact.digest == expected_digest, f'Unexpected artifact digest: {artifact.digest}'
+    filename = artifact_path.split('/')[-1].split(':')[0] + '.pth'
+    entry = artifact.get_entry(filename)
+    path = Path(checkpoints_root) / filename
+    # an existing local checkpoint is never overwritten:
+    if not path.is_file():
+        entry.download(root=str(checkpoints_root))
+    md5 = base64.b64encode(hashlib.md5(path.read_bytes()).digest()).decode()
+    assert md5 == entry.digest, f'{path.name} does not match {artifact_path}'
+    return path

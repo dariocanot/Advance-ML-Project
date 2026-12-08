@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import torch
 from torch import nn
+import torch.nn.functional as F
 from matplotlib.ticker import PercentFormatter
 from IPython.display import display
 
@@ -202,5 +203,134 @@ def train_model(model: nn.Module, train_loader, val_loader, num_epochs: int,
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint['model_state_dict'])
     model.eval()
+    print(f'Best validation accuracy: {metrics.best_val_acc:.2%} (epoch {checkpoint["epoch"]})')
+    return metrics
+
+
+def distillation_loss(student_pred, teacher_pred, temperature: float):
+    """Temperature-scaled KL divergence from teacher to student, multiplied by T^2."""
+    student_log_soft = F.log_softmax(student_pred / temperature, dim=1)
+    teacher_soft = F.softmax(teacher_pred / temperature, dim=1)
+    kl = F.kl_div(student_log_soft, teacher_soft, reduction='batchmean')
+    return kl * temperature**2
+
+
+def train_distillation(student: nn.Module, teacher: nn.Module, train_loader, val_loader,
+                       num_epochs: int, lr: float, l2_reg: float, gamma: float,
+                       temperature: float, alpha: float, checkpoint_path,
+                       config: dict, run=None, early_stopping: bool = True,
+                       stopping_patience: int = 5, dynamic_plot: bool = True,
+                       title: str = 'Distillation'):
+    """Train a student with hard labels and a frozen teacher; save its best validation checkpoint."""
+    assert num_epochs > 0 and stopping_patience > 0 and temperature >= 1 and 0 <= alpha <= 1
+    assert len(train_loader) > 0 and len(val_loader) > 0
+    assert not any(param.requires_grad for param in teacher.parameters()), 'Teacher is not frozen'
+    device = next(student.parameters()).device
+    loss_func = nn.CrossEntropyLoss()
+    # only the student is optimized:
+    opt = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=l2_reg)
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=gamma)
+    metrics = TrainingMetrics()
+    checkpoint_path = Path(checkpoint_path)
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    best_val_acc = -1.
+    epochs_without_improvement = 0
+    metrics.stopped_early = False
+    status = display('Training initialized', display_id=True) if dynamic_plot else None
+    plot_display = None
+    start = time.perf_counter()
+
+    for e in range(num_epochs):
+        epoch_start = time.perf_counter()
+        student.train()
+        teacher.eval()
+        epoch_lr = opt.param_groups[0]['lr']
+        num_batches = len(train_loader)
+        update_interval = max(1, num_batches // 20)
+        running_correct, running_samples = 0., 0
+        kd_loss_sum, total_loss_sum = 0., 0.
+        for b, (x, y) in enumerate(train_loader, start=1):
+            x, y = x.to(device), y.to(device)
+            opt.zero_grad()
+            pred = student(x)
+            with torch.no_grad():
+                teacher_pred = teacher(x)
+            hard_loss = loss_func(pred, y)
+            soft_loss = distillation_loss(pred, teacher_pred, temperature)
+            loss = (1 - alpha) * hard_loss + alpha * soft_loss
+            loss.backward()
+            opt.step()
+            batch_acc = get_batch_acc(pred, y)
+            # train/loss keeps the hard-label cross-entropy, comparable with the baseline:
+            metrics.log_train(hard_loss.item(), batch_acc, y.size(0))
+            kd_loss_sum += soft_loss.item() * y.size(0)
+            total_loss_sum += loss.item() * y.size(0)
+            running_correct += batch_acc * y.size(0)
+            running_samples += y.size(0)
+            if status is not None and (b % update_interval == 0 or b == num_batches):
+                filled = int(20 * b / num_batches)
+                bar = '#' * filled + '-' * (20 - filled)
+                status.update(f'Epoch {e + 1}/{num_epochs} | [{bar}] '
+                              f'{b}/{num_batches} batches | '
+                              f'Train accuracy: {running_correct / running_samples:.2%}')
+
+        if status is not None:
+            status.update(f'Epoch {e + 1}/{num_epochs} | Validating... | '
+                          f'Train accuracy: {running_correct / running_samples:.2%}')
+        val_loss, val_acc = evaluate_model(student, val_loader, loss_func)
+        metrics.log_val(val_loss, val_acc)
+        train_loss, _ = metrics.epoch_loss
+        train_acc, _ = metrics.epoch_acc
+        if val_acc > best_val_acc:
+            best_val_acc = val_acc
+            epochs_without_improvement = 0
+            torch.save({'model_state_dict': student.state_dict(), 'epoch': e + 1,
+                        'val_acc': val_acc, 'val_loss': val_loss,
+                        'config': config}, checkpoint_path)
+        else:
+            epochs_without_improvement += 1
+
+        if device.type == 'cuda':
+            torch.cuda.synchronize()
+        row = {'epoch': e + 1, 'train/loss': train_loss, 'train/acc': train_acc,
+               'train/kd_loss': kd_loss_sum / running_samples,
+               'train/total_loss': total_loss_sum / running_samples,
+               'val/loss': val_loss, 'val/acc': val_acc,
+               'val/best_acc': best_val_acc, 'learning_rate': epoch_lr,
+               'epoch_seconds': time.perf_counter() - epoch_start,
+               'epochs_without_improvement': epochs_without_improvement}
+        metrics.history.append(row)
+        if run is not None:
+            run.log(row)
+        message = (f'Epoch {e + 1}/{num_epochs} | '
+                   f'Train accuracy: {train_acc:.2%} | Validation accuracy: {val_acc:.2%} | '
+                   f'Loss: {train_loss:.4f} / {val_loss:.4f} | KD loss: {row["train/kd_loss"]:.4f}')
+        if early_stopping:
+            message += f' | Patience: {epochs_without_improvement}/{stopping_patience}'
+        if dynamic_plot:
+            if status is not None:
+                status.update(message)
+            fig = metrics.plot(title=title, max_epochs=num_epochs)
+            if plot_display is None:
+                plot_display = display(fig, display_id=True)
+            else:
+                plot_display.update(fig)
+            plt.close(fig)
+        else:
+            print(message)
+        scheduler.step()
+
+        if (early_stopping and epochs_without_improvement >= stopping_patience
+                and e + 1 < num_epochs):
+            metrics.stopped_early = True
+            print(f'Early stopping after {e + 1} epochs')
+            break
+
+    metrics.training_seconds = time.perf_counter() - start
+    metrics.epochs_completed = metrics.epoch
+    metrics.stop_reason = 'early_stopping' if metrics.stopped_early else 'max_epochs'
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    student.load_state_dict(checkpoint['model_state_dict'])
+    student.eval()
     print(f'Best validation accuracy: {metrics.best_val_acc:.2%} (epoch {checkpoint["epoch"]})')
     return metrics
