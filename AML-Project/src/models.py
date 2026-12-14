@@ -48,3 +48,14 @@ def build_teacher(num_classes: int = 10, pretrained: bool = True):
         block.requires_grad_(False)
         block.eval()
     return model
+
+
+class UniformTeacher(nn.Module):
+    """Parameter-free teacher with constant logits; distilling from it at T=1 is label smoothing."""
+
+    def __init__(self, num_classes: int = 10):
+        super().__init__()
+        self.num_classes = num_classes
+
+    def forward(self, x):
+        return x.new_zeros(x.size(0), self.num_classes)

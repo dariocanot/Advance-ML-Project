@@ -2,8 +2,11 @@ from math import comb
 
 import numpy as np
 import torch
+from scipy.optimize import minimize_scalar
+from scipy.stats import t as student_t, ttest_1samp, wilcoxon
 from torch import nn
 
+from src.corruptions import mixup_targets
 from src.utils import SEED, BATCH_SIZE
 
 
@@ -54,6 +57,46 @@ def kl_divergence(p: np.ndarray, q: np.ndarray, eps: float = 1e-12):
     return (p * (np.log(p) - np.log(q))).sum(axis=1)
 
 
+def soft_cross_entropy(probs: np.ndarray, targets: np.ndarray, eps: float = 1e-12):
+    """Cross-entropy between soft targets and predicted probabilities."""
+    return -(targets * np.log(np.clip(probs, eps, None))).sum(axis=1)
+
+
+def pair_mass(probs: np.ndarray, labels_a: np.ndarray, labels_b: np.ndarray):
+    """Probability assigned to the two classes present in a mixture."""
+    rows = np.arange(len(labels_a))
+    return probs[rows, labels_a] + probs[rows, labels_b]
+
+
+def predicted_share(probs: np.ndarray, labels_a: np.ndarray, labels_b: np.ndarray):
+    """Share of the first class within the probability of the two mixed classes."""
+    rows = np.arange(len(labels_a))
+    return probs[rows, labels_a] / pair_mass(probs, labels_a, labels_b)
+
+
+def both_in_top2(probs: np.ndarray, labels_a: np.ndarray, labels_b: np.ndarray):
+    """Whether the two mixed classes are the two most probable classes."""
+    top2 = np.sort(np.argsort(probs, axis=1)[:, -2:], axis=1)
+    pair = np.sort(np.stack([labels_a, labels_b], axis=1), axis=1)
+    return (top2 == pair).all(axis=1)
+
+
+
+def mixup_metric_values(probs: np.ndarray, labels_a: np.ndarray, labels_b: np.ndarray, lam: float,
+                        teacher_probs: np.ndarray = None):
+    """Per-mixture MixUp metrics of one model at one mixing weight."""
+    targets = mixup_targets(labels_a, labels_b, lam, probs.shape[1])
+    share = predicted_share(probs, labels_a, labels_b)
+    values = {'brier': brier_score(probs, targets), 'soft_ce': soft_cross_entropy(probs, targets),
+              'pair_mass': pair_mass(probs, labels_a, labels_b),
+              'share': share, 'share_error': np.abs(share - lam),
+              'both_top2': both_in_top2(probs, labels_a, labels_b).astype(float)}
+    if lam > 0.5:
+        values['dominant_acc'] = (probs.argmax(1) == labels_a).astype(float)
+    if teacher_probs is not None:
+        values['teacher_kl'] = kl_divergence(teacher_probs, probs)
+    return values
+
 ### set-level metrics:
 
 def expected_calibration_error(probs: np.ndarray, labels: np.ndarray, num_bins: int = 15):
@@ -87,6 +130,17 @@ def error_consistency(correct_a: np.ndarray, correct_b: np.ndarray):
     return (observed - expected) / (1 - expected)
 
 
+### temperature scaling:
+
+def fit_temperature(logits: np.ndarray, labels: np.ndarray, bounds: tuple = (0.05, 20.)):
+    """Single temperature minimizing the negative log-likelihood of the given logits."""
+    def objective(log_t):
+        return nll(softmax(logits / np.exp(log_t)), labels).mean()
+    result = minimize_scalar(objective, bounds=np.log(bounds), method='bounded',
+                             options={'xatol': 1e-6})
+    return float(np.exp(result.x))
+
+
 ### statistics:
 
 def bootstrap_ci(statistic, num_samples: int, num_resamples: int = 2000,
@@ -115,3 +169,32 @@ def mcnemar_test(correct_a: np.ndarray, correct_b: np.ndarray):
         return only_a, only_b, 1.
     tail = sum(comb(n, k) for k in range(min(only_a, only_b) + 1))
     return only_a, only_b, min(1., 2 * tail / 2**n)
+
+
+def wilcoxon_test(values_a: np.ndarray, values_b: np.ndarray):
+    """Two-sided Wilcoxon signed-rank test on paired per-sample values."""
+    result = wilcoxon(values_b, values_a, alternative='two-sided')
+    return float(result.statistic), float(result.pvalue)
+
+
+def holm(p_values):
+    """Holm step-down adjusted p-values for a family of tests."""
+    p_values = np.asarray(p_values, dtype=float)
+    order = np.argsort(p_values)
+    adjusted = np.empty_like(p_values)
+    running = 0.
+    for rank, i in enumerate(order):
+        running = max(running, (len(p_values) - rank) * p_values[i])
+        adjusted[i] = min(1., running)
+    return adjusted
+
+
+def seed_summary(differences: np.ndarray, level: float = 0.95):
+    """Mean, spread, t-interval and one-sample t-test of per-seed paired differences."""
+    differences = np.asarray(differences, dtype=float)
+    k = len(differences)
+    mean, sd = differences.mean(), differences.std(ddof=1)
+    half = student_t.ppf((1 + level) / 2, k - 1) * sd / np.sqrt(k)
+    return {'mean': mean, 'sd': sd, 'ci_low': mean - half, 'ci_high': mean + half,
+            't_p': float(ttest_1samp(differences, 0.).pvalue),
+            'n_positive': int((differences > 0).sum()), 'n_seeds': k}

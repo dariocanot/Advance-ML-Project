@@ -334,3 +334,129 @@ def train_distillation(student: nn.Module, teacher: nn.Module, train_loader, val
     student.eval()
     print(f'Best validation accuracy: {metrics.best_val_acc:.2%} (epoch {checkpoint["epoch"]})')
     return metrics
+
+
+def mixup_batch(x, y, alpha: float, rng: np.random.Generator, generator: torch.Generator):
+    """Blend a batch with a random permutation of itself; lambda ~ Beta(alpha, alpha)."""
+    lam = float(rng.beta(alpha, alpha)) if alpha > 0 else 1.
+    perm = torch.randperm(x.size(0), generator=generator).to(x.device)
+    return lam * x + (1 - lam) * x[perm], y, y[perm], lam
+
+
+def train_mixup(model: nn.Module, train_loader, val_loader, num_epochs: int,
+                lr: float, l2_reg: float, gamma: float, mixup_alpha: float, mixup_seed: int,
+                checkpoint_path, config: dict, run=None, early_stopping: bool = True,
+                stopping_patience: int = 5, dynamic_plot: bool = True,
+                title: str = 'MixUp training'):
+    """Train a classifier on MixUp blends of each batch; select the best clean validation checkpoint."""
+    assert num_epochs > 0 and stopping_patience > 0 and mixup_alpha >= 0
+    assert len(train_loader) > 0 and len(val_loader) > 0
+    device = next(model.parameters()).device
+    loss_func = nn.CrossEntropyLoss()
+    trainable_params = [param for param in model.parameters() if param.requires_grad]
+    opt = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=l2_reg)
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=gamma)
+    # mixing weights and partners use their own generators, leaving the augmentation stream unchanged:
+    rng = np.random.default_rng(mixup_seed)
+    generator = torch.Generator().manual_seed(mixup_seed)
+    metrics = TrainingMetrics()
+    checkpoint_path = Path(checkpoint_path)
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    best_val_acc = -1.
+    epochs_without_improvement = 0
+    metrics.stopped_early = False
+    status = display('Training initialized', display_id=True) if dynamic_plot else None
+    plot_display = None
+    start = time.perf_counter()
+
+    for e in range(num_epochs):
+        epoch_start = time.perf_counter()
+        model.train()
+        # preserve the running statistics of frozen batch normalization layers:
+        for name in getattr(model, 'frozen_blocks', ()):
+            getattr(model, name).eval()
+        epoch_lr = opt.param_groups[0]['lr']
+        num_batches = len(train_loader)
+        update_interval = max(1, num_batches // 20)
+        running_correct, running_samples = 0., 0
+        lam_sum = 0.
+        for b, (x, y) in enumerate(train_loader, start=1):
+            x, y = x.to(device), y.to(device)
+            x, y_a, y_b, lam = mixup_batch(x, y, mixup_alpha, rng, generator)
+            opt.zero_grad()
+            pred = model(x)
+            loss = lam * loss_func(pred, y_a) + (1 - lam) * loss_func(pred, y_b)
+            loss.backward()
+            opt.step()
+            # accuracy against the blended labels:
+            batch_acc = lam * get_batch_acc(pred, y_a) + (1 - lam) * get_batch_acc(pred, y_b)
+            metrics.log_train(loss.item(), batch_acc, y.size(0))
+            lam_sum += lam * y.size(0)
+            running_correct += batch_acc * y.size(0)
+            running_samples += y.size(0)
+            if status is not None and (b % update_interval == 0 or b == num_batches):
+                filled = int(20 * b / num_batches)
+                bar = '#' * filled + '-' * (20 - filled)
+                status.update(f'Epoch {e + 1}/{num_epochs} | [{bar}] '
+                              f'{b}/{num_batches} batches | '
+                              f'Train accuracy: {running_correct / running_samples:.2%}')
+
+        if status is not None:
+            status.update(f'Epoch {e + 1}/{num_epochs} | Validating... | '
+                          f'Train accuracy: {running_correct / running_samples:.2%}')
+        val_loss, val_acc = evaluate_model(model, val_loader, loss_func)
+        metrics.log_val(val_loss, val_acc)
+        train_loss, _ = metrics.epoch_loss
+        train_acc, _ = metrics.epoch_acc
+        if val_acc > best_val_acc:
+            best_val_acc = val_acc
+            epochs_without_improvement = 0
+            torch.save({'model_state_dict': model.state_dict(), 'epoch': e + 1,
+                        'val_acc': val_acc, 'val_loss': val_loss,
+                        'config': config}, checkpoint_path)
+        else:
+            epochs_without_improvement += 1
+
+        if device.type == 'cuda':
+            torch.cuda.synchronize()
+        row = {'epoch': e + 1, 'train/loss': train_loss, 'train/acc': train_acc,
+               'train/mean_lambda': lam_sum / running_samples,
+               'val/loss': val_loss, 'val/acc': val_acc,
+               'val/best_acc': best_val_acc, 'learning_rate': epoch_lr,
+               'epoch_seconds': time.perf_counter() - epoch_start,
+               'epochs_without_improvement': epochs_without_improvement}
+        metrics.history.append(row)
+        if run is not None:
+            run.log(row)
+        message = (f'Epoch {e + 1}/{num_epochs} | '
+                   f'Train accuracy: {train_acc:.2%} | Validation accuracy: {val_acc:.2%} | '
+                   f'Loss: {train_loss:.4f} / {val_loss:.4f}')
+        if early_stopping:
+            message += f' | Patience: {epochs_without_improvement}/{stopping_patience}'
+        if dynamic_plot:
+            if status is not None:
+                status.update(message)
+            fig = metrics.plot(title=title, max_epochs=num_epochs)
+            if plot_display is None:
+                plot_display = display(fig, display_id=True)
+            else:
+                plot_display.update(fig)
+            plt.close(fig)
+        else:
+            print(message)
+        scheduler.step()
+
+        if (early_stopping and epochs_without_improvement >= stopping_patience
+                and e + 1 < num_epochs):
+            metrics.stopped_early = True
+            print(f'Early stopping after {e + 1} epochs')
+            break
+
+    metrics.training_seconds = time.perf_counter() - start
+    metrics.epochs_completed = metrics.epoch
+    metrics.stop_reason = 'early_stopping' if metrics.stopped_early else 'max_epochs'
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()
+    print(f'Best validation accuracy: {metrics.best_val_acc:.2%} (epoch {checkpoint["epoch"]})')
+    return metrics
