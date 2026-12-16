@@ -11,16 +11,21 @@ from src.utils import SEED, BATCH_SIZE
 
 
 def predict_logits(model: nn.Module, images: torch.Tensor, corruption=None,
-                   batch_size: int = BATCH_SIZE):
-    """Return the logits of a model for a tensor of images, optionally corrupted batch by batch."""
+                   batch_size: int = BATCH_SIZE, noise=None):
+    """Return logits, optionally using a fixed noise tensor aligned with the images."""
     device = next(model.parameters()).device
     model.eval()
     outputs = []
+    if noise is not None and (corruption is None or noise.shape != images.shape):
+        raise ValueError('Noise must match images and requires a corruption function')
     with torch.no_grad():
         for start in range(0, len(images), batch_size):
             x = images[start:start + batch_size].to(device)
             if corruption is not None:
-                x = corruption(x)
+                if noise is None:
+                    x = corruption(x)
+                else:
+                    x = corruption(x, noise[start:start + batch_size].to(device))
             outputs.append(model(x).float().cpu())
     return torch.cat(outputs).numpy()
 
@@ -175,6 +180,11 @@ def wilcoxon_test(values_a: np.ndarray, values_b: np.ndarray):
     """Two-sided Wilcoxon signed-rank test on paired per-sample values."""
     result = wilcoxon(values_b, values_a, alternative='two-sided')
     return float(result.statistic), float(result.pvalue)
+
+
+def mean_confidence(probs: np.ndarray):
+    """Mean maximum predicted class probability."""
+    return probs.max(axis=1).mean()
 
 
 def holm(p_values):
